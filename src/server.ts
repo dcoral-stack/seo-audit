@@ -256,6 +256,27 @@ _Composing your own analysis? Call \`composition_cookbook\` first — the data-s
 
 export function createServer(): { server: McpServer; run: () => Promise<void> } {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, { instructions: SERVER_INSTRUCTIONS });
+  // Some hosts (the Claude desktop app) show the model only the text block and drop structuredContent, so a
+  // tool that answers "47 keywords via Google Ads" in text and keeps the rows in structuredContent looks empty.
+  // Append the structured data to the text as compact JSON when the text is only a short summary. Set
+  // SAC_STRUCTURED_ONLY=1 to keep the old text-only behaviour (hosts that read structuredContent themselves).
+  if (process.env.SAC_STRUCTURED_ONLY !== '1') {
+    const MAX_JSON = 150_000;
+    const registerTool = server.registerTool.bind(server) as (...a: any[]) => any;
+    (server as any).registerTool = (name: string, config: unknown, cb: (...a: any[]) => any) =>
+      registerTool(name, config, async (...args: any[]) => {
+        const res = await cb(...args);
+        try {
+          const sc = res?.structuredContent;
+          const blocks = res?.content;
+          if (sc && Array.isArray(blocks) && blocks.length === 1 && blocks[0]?.type === 'text' && String(blocks[0].text).length < 600) {
+            const json = JSON.stringify(sc);
+            if (json.length <= MAX_JSON) blocks[0] = { type: 'text', text: `${blocks[0].text}\n\n${json}` };
+          }
+        } catch { /* leave the result as it was */ }
+        return res;
+      });
+  }
   // Durable registry in the data dir (#9): a later process can still report a finished job, or an
   // interrupted one whose process died. Falls back to memory-only if the file can't be opened.
   // SAC_JOB_RUNNER=external (#56): jobs are only queued here and a seo-audit-runner process runs them.
