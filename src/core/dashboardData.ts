@@ -23,6 +23,7 @@ import {
 } from './summaryData.js';
 import { monthlyFromHistory, type HistoryRow, type MonthRow } from './backlinkProfile.js';
 import { cwvFieldPayload, type CwvField } from './CruxSync.js';
+import { keywordDemandPayload, type DemandPayload } from './keywordDemand.js';
 
 export interface BacklinkProfile {
   summary: { backlinks: number; referringDomains: number; domainRank: number | null; brokenBacklinks: number; brokenPages: number; nofollowPct: number | null; fetchedAt: string | null } | null;
@@ -36,6 +37,8 @@ export interface BacklinkProfile {
 }
 
 export interface DashboardData {
+  /** SEOCoral fork: Keyword Planner demand joined to GSC and the crawl (null until keywords are saved). */
+  keywordDemand?: DemandPayload | null;
   siteUrl: string;
   /** Live data-freshness / job status read from the DB on every load (not cached). */
   freshness?: DataFreshness;
@@ -234,9 +237,12 @@ interface Totals { clicks: number; impressions: number; position: number }
 // 30: gscShape only while the GSC storage is pending or migrating (never after the migration).
 // 31: auditDeltas[].excluded and findings.byCategory[].regrouped (regrouped checks left out of the counts).
 // 32: segmentsLastDate + breakdownWindowStart (the device / country panels' empty state, the coverage chip).
-const PAYLOAD_VERSION = '32';
+const PAYLOAD_VERSION = '32-es1'; // SEOCoral fork: findings per check
 
 /** Build the dashboard payload for a property from its synced GSC history. */
+/** SEOCoral fork: findings listed per check in the dashboard / export (the rest stay in the counts and query_audit). */
+export const FINDINGS_PER_CHECK = 50;
+
 export function getDashboardData(dataDir: string, siteUrl: string): DashboardData {
   const db = new AuditDatabase(dbPathFor(dataDir, siteUrl));
   try {
@@ -266,7 +272,7 @@ export function getDashboardData(dataDir: string, siteUrl: string): DashboardDat
     const version = `${PAYLOAD_VERSION}|${ver.sa ?? 'none'}|${ver.run ?? 'none'}|${ver.pg}|${ver.ar ?? ''}|${ver.rh ?? ''}|${ver.sf}|${ver.ms}|${ver.pb ?? ''}|${ver.lp ?? ''}|${ver.cr ?? ''}|${ver.rp ?? ''}|${ver.ui ?? ''}|${ver.bp ?? ''}`;
     const hit = db.db.prepare('SELECT payload FROM dashboard_cache WHERE id=1 AND version=?').get(version) as { payload: string } | undefined;
     // A corrupt/truncated cache row must fall through to a rebuild, not throw forever.
-    if (hit) { try { return { ...(JSON.parse(hit.payload) as DashboardData), freshness: getDataFreshness(db.db, liveJobTypes(dataDir, jobScopeFor(dataDir, siteUrl))), cwvField: cwvFieldPayload(db.db) }; } catch { /* rebuild below */ } }
+    if (hit) { try { return { ...(JSON.parse(hit.payload) as DashboardData), freshness: getDataFreshness(db.db, liveJobTypes(dataDir, jobScopeFor(dataDir, siteUrl))), cwvField: cwvFieldPayload(db.db), keywordDemand: keywordDemandPayload(db.db) }; } catch { /* rebuild below */ } }
 
     // Use the finalised date (trailing partial GSC days trimmed) for ALL windows + charts, so the
     // dashboard never shows the "traffic tanking" cliff of unfinalised data.
@@ -284,7 +290,7 @@ export function getDashboardData(dataDir: string, siteUrl: string): DashboardDat
           ON CONFLICT(id) DO UPDATE SET version=excluded.version, payload=excluded.payload, created_at=excluded.created_at`)
           .run(version, JSON.stringify(payload));
       } catch { /* cache is an optimisation */ }
-      return { ...payload, freshness: getDataFreshness(db.db, liveJobTypes(dataDir, jobScopeFor(dataDir, siteUrl))), cwvField: cwvFieldPayload(db.db) };
+      return { ...payload, freshness: getDataFreshness(db.db, liveJobTypes(dataDir, jobScopeFor(dataDir, siteUrl))), cwvField: cwvFieldPayload(db.db), keywordDemand: keywordDemandPayload(db.db) };
     }
     // Upper bound: never include unfinalised days past effectiveMax. Windows anchored on maxDate
     // only set a lower bound (date > date(maxDate,'-Nd')), so without this the partial trailing
@@ -1036,7 +1042,7 @@ export function getDashboardData(dataDir: string, siteUrl: string): DashboardDat
         .run(version, JSON.stringify(payload));
     } catch { /* cache is an optimisation, never block the dashboard on it */ }
     // Freshness is read live on every load (outside the cache) - see dataFreshness.ts.
-    return { ...payload, freshness: getDataFreshness(db.db, liveJobTypes(dataDir, jobScopeFor(dataDir, siteUrl))), cwvField: cwvFieldPayload(db.db) };
+    return { ...payload, freshness: getDataFreshness(db.db, liveJobTypes(dataDir, jobScopeFor(dataDir, siteUrl))), cwvField: cwvFieldPayload(db.db), keywordDemand: keywordDemandPayload(db.db) };
   } finally {
     db.close();
   }
@@ -1069,7 +1075,12 @@ function crawlSide(db: Database.Database, maxDate: string | null): Pick<Dashboar
       coveragePct: totalInternalPages > 0 && c.urls ? Math.min(100, Math.round((c.urls / totalInternalPages) * 1000) / 10) : null,
       clicksAtRisk: atRisk.get(c.check_id) ?? null,
     }));
-    const topRaw = db.prepare('SELECT check_id, category, severity, labels, url_key, evidence, traffic_at_risk, effort, priority, recommendation FROM findings WHERE run_id=? ORDER BY priority DESC LIMIT 50').all(lastRun.run_id) as NonNullable<DashboardData['findings']>['top'];
+    // SEOCoral fork: up to FINDINGS_PER_CHECK of EACH check (was the 50 highest overall), so every area /
+    // severity the counters show has rows to filter to, while a check repeated on thousands of pages
+    // stays bounded. Still ordered by priority.
+    const topRaw = db.prepare(`SELECT check_id, category, severity, labels, url_key, evidence, traffic_at_risk, effort, priority, recommendation FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY check_id ORDER BY priority DESC, id) rn FROM findings WHERE run_id=?
+      ) WHERE rn <= ${FINDINGS_PER_CHECK} ORDER BY priority DESC, check_id, rn`).all(lastRun.run_id) as NonNullable<DashboardData['findings']>['top'];
     // Impact = priority normalised to the run's top finding (preserves magnitude), shown as a
     // 0–100 index + S/M/L/XL size instead of a clicks "forecast".
     const maxPrio = Math.max(1, ...topRaw.map(f => f.priority || 0));
